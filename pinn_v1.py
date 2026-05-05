@@ -80,19 +80,30 @@ class NeutronDataset(Dataset):
 # ---------------------------------------------------------------------------
 class NeutronPINN(nn.Module):
     """
-    Fully-connected PINN with Tanh activations and Xavier weight initialisation.
+    Fully-connected PINN with SiLU activations, optional residual connections,
+    and Xavier weight initialisation.
     Input  : 7 problem parameters
     Output : [φ(z_0), …, φ(z_63)]  — shape (N, N_SPATIAL)
+
+    Parameters
+    ----------
+    residual : bool
+        When True, adds skip connections between every pair of hidden layers.
+        Requires num_hidden to be even. Has no effect on checkpoint shape for
+        num_hidden <= 4 without residual, so old checkpoints remain loadable
+        when residual=False (the default).
     """
 
     def __init__(
         self,
-        input_dim:  int = 7,
-        hidden_dim: int = 256,
-        output_dim: int = N_SPATIAL,
-        num_hidden: int = 4,
+        input_dim:  int  = 7,
+        hidden_dim: int  = 256,
+        output_dim: int  = N_SPATIAL,
+        num_hidden: int  = 4,
+        residual:   bool = False,
     ):
         super().__init__()
+        self.residual     = residual
         self.input_layer  = nn.Linear(input_dim, hidden_dim)
         self.hidden       = nn.ModuleList(
             [nn.Linear(hidden_dim, hidden_dim) for _ in range(num_hidden)]
@@ -107,9 +118,17 @@ class NeutronPINN(nn.Module):
                 nn.init.zeros_(m.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x = torch.tanh(self.input_layer(x))
-        for layer in self.hidden:
-            x = torch.tanh(layer(x))
+        x = torch.nn.functional.silu(self.input_layer(x))
+        if self.residual:
+            # Pair-wise skip connections: every two layers form a residual block
+            for i in range(0, len(self.hidden), 2):
+                h = torch.nn.functional.silu(self.hidden[i](x))
+                if i + 1 < len(self.hidden):
+                    h = torch.nn.functional.silu(self.hidden[i + 1](h))
+                x = x + h          # residual add
+        else:
+            for layer in self.hidden:
+                x = torch.nn.functional.silu(layer(x))
         return self.output_layer(x)
 
 
@@ -199,11 +218,14 @@ def boundary_condition_loss(
     Enforces Marshak (partial-current) boundary conditions at both ends of the
     slab.  The incoming partial current on each face equals boundary_src:
 
-        J⁺(z=0) = φ[0]/4 − D/(2Δz) · (φ[1] − φ[0])   = J_in
-        J⁻(z=L) = φ[-1]/4 + D/(2Δz) · (φ[-1] − φ[-2]) = J_in
+        J⁺(z=0) = φ[0]/4 − (D/2) · dφ/dz|₀  = J_in
+        J⁻(z=L) = φ[-1]/4 + (D/2) · dφ/dz|_L = J_in
 
-    One-sided (first-order) finite differences are used for the boundary
-    derivatives, matching the stencil used to derive leakage.
+    Second-order one-sided finite differences are used for the boundary
+    derivatives, consistent with the interior second-order central stencil:
+
+        dφ/dz|₀  ≈ (−3φ[0] + 4φ[1] − φ[2])    / (2Δz)   (forward)
+        dφ/dz|_L ≈ ( 3φ[-1] − 4φ[-2] + φ[-3])  / (2Δz)  (backward)
     """
     pred = scaler_y.inverse_transform(pred_scaled)
     # softplus ensures residual is evaluated on physically valid (positive) flux
@@ -219,13 +241,17 @@ def boundary_condition_loss(
     D        = 1.0 / (3.0 * sigma_tr)  # (batch,)
     dz       = L / (N_SPATIAL - 1)
 
-    coeff = D / (2.0 * dz)             # D / (2Δz), shape (batch,)
+    half_D = D / 2.0                   # D/2, shape (batch,)
 
-    # Left boundary (z=0): J+ = φ[0]/4 − D/(2Δz)*(φ[1]−φ[0])
-    res_left  = phi[:, 0] / 4.0 - coeff * (phi[:, 1]  - phi[:, 0])  - J_in
+    # Second-order one-sided FD at each boundary
+    dphi_dz_left  = (-3*phi[:, 0] + 4*phi[:, 1] - phi[:, 2])    / (2.0 * dz)
+    dphi_dz_right = ( 3*phi[:,-1] - 4*phi[:,-2] + phi[:,-3])     / (2.0 * dz)
 
-    # Right boundary (z=L): J- = φ[-1]/4 + D/(2Δz)*(φ[-1]−φ[-2])
-    res_right = phi[:, -1] / 4.0 + coeff * (phi[:, -1] - phi[:, -2]) - J_in
+    # Left boundary (z=0): J+ = φ[0]/4 − (D/2)·dφ/dz|₀
+    res_left  = phi[:, 0]  / 4.0 - half_D * dphi_dz_left  - J_in
+
+    # Right boundary (z=L): J- = φ[-1]/4 + (D/2)·dφ/dz|_L
+    res_right = phi[:, -1] / 4.0 + half_D * dphi_dz_right - J_in
 
     return torch.mean(res_left ** 2 + res_right ** 2)
 
@@ -361,6 +387,145 @@ def train_model(
         model.load_state_dict(best_model_state)
         weighter.load_state_dict(best_weight_state)
     return model, weighter, history
+
+
+# ---------------------------------------------------------------------------
+# Resume training from a checkpoint
+# ---------------------------------------------------------------------------
+def resume_training(
+    checkpoint_path: str,
+    train_loader:    DataLoader,
+    val_loader:      DataLoader,
+    *,
+    additional_epochs: int   = 1000,
+    lr:                float = 1e-4,
+    patience:          int   = 200,
+    save_path:         str   = "neutron_pinn.pt",
+    device:            str   = "cpu",
+) -> tuple["NeutronPINN", "AdaptiveLossWeighter", dict]:
+    """
+    Continue training from a saved checkpoint without redoing prior epochs.
+
+    If the checkpoint contains 'optimizer_state' and 'scheduler_state' (saved
+    by a previous resume_training call), they are restored exactly.  Otherwise
+    — e.g. for the original neutron_pinn.pt that only stores model weights —
+    a fresh AdamW is created at the specified *lr* (default 1e-4, appropriate
+    for fine-tuning after cosine annealing has wound down to ~0).
+
+    The function saves an updated checkpoint to *save_path* when done.
+
+    Returns (model, weighter, history_combined).
+    """
+    ckpt = torch.load(checkpoint_path, map_location=device, weights_only=False)
+
+    # Restore model architecture (falls back to defaults for old checkpoints)
+    model_config = ckpt.get("model_config", {})
+    model = NeutronPINN(**model_config).to(device)
+    model.load_state_dict(ckpt["model_state"])
+
+    # Restore adaptive loss weighter
+    weighter = AdaptiveLossWeighter().to(device)
+    weighter.load_state_dict(ckpt["weighter_state"])
+
+    # Reconstruct TorchScaler for physics losses
+    scaler_y_torch = TorchScaler.__new__(TorchScaler)
+    scaler_y_torch.mean  = torch.tensor(ckpt["scaler_y_mean"],  dtype=torch.float32, device=device)
+    scaler_y_torch.scale = torch.tensor(ckpt["scaler_y_scale"], dtype=torch.float32, device=device)
+
+    all_params = list(model.parameters()) + list(weighter.parameters())
+    optimizer  = torch.optim.AdamW(all_params, lr=lr, weight_decay=1e-4)
+    scheduler  = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=additional_epochs)
+
+    if ckpt.get("optimizer_state") is not None:
+        optimizer.load_state_dict(ckpt["optimizer_state"])
+    if ckpt.get("scheduler_state") is not None:
+        scheduler.load_state_dict(ckpt["scheduler_state"])
+
+    epoch_offset = ckpt.get("epoch", 0)
+    prior_hist   = ckpt.get("history") or {k: [] for k in (
+        "train_data", "train_phys", "train_bc", "train_total",
+        "val_data",   "val_phys",   "val_bc",   "val_total",
+    )}
+
+    best_val          = float("inf")
+    best_model_state  = None
+    best_weight_state = None
+    wait              = 0
+
+    new_hist = {k: [] for k in prior_hist}
+
+    for epoch in range(1, additional_epochs + 1):
+        tr_d, tr_p, tr_b, tr_total  = _run_epoch(
+            model, train_loader, scaler_y_torch, 0.1, 0.1, device, optimizer, weighter
+        )
+        va_d, va_p, va_b, val_total = _run_epoch(
+            model, val_loader, scaler_y_torch, 0.1, 0.1, device, weighter=weighter
+        )
+        scheduler.step()
+
+        new_hist["train_data"].append(tr_d)
+        new_hist["train_phys"].append(tr_p)
+        new_hist["train_bc"].append(tr_b)
+        new_hist["train_total"].append(tr_total)
+        new_hist["val_data"].append(va_d)
+        new_hist["val_phys"].append(va_p)
+        new_hist["val_bc"].append(va_b)
+        new_hist["val_total"].append(val_total)
+
+        abs_epoch = epoch_offset + epoch
+        if epoch % 50 == 0 or epoch == 1:
+            w = weighter.effective_weights()
+            print(
+                f"Epoch {abs_epoch:5d} | "
+                f"Train  data={tr_d:.4e}  phys={tr_p:.4e}  bc={tr_b:.4e}  total={tr_total:.4e} | "
+                f"Val    data={va_d:.4e}  phys={va_p:.4e}  bc={va_b:.4e}  total={val_total:.4e} | "
+                f"w=[{w[0]:.3f},{w[1]:.3f},{w[2]:.3f}]"
+            )
+
+        if val_total < best_val:
+            best_val          = val_total
+            wait              = 0
+            best_model_state  = {k: v.clone() for k, v in model.state_dict().items()}
+            best_weight_state = {k: v.clone() for k, v in weighter.state_dict().items()}
+            best_opt_state    = optimizer.state_dict()
+            best_sch_state    = scheduler.state_dict()
+        else:
+            wait += 1
+            if wait >= patience:
+                print(f"Early stopping at epoch {abs_epoch}.")
+                break
+
+    if best_model_state is not None:
+        model.load_state_dict(best_model_state)
+        weighter.load_state_dict(best_weight_state)
+
+    # Merge histories
+    combined_hist = {k: prior_hist[k] + new_hist[k] for k in prior_hist}
+
+    # Reconstruct sklearn-compatible scalers for the save payload
+    from sklearn.preprocessing import StandardScaler as _SS
+    sx = _SS(); sx.mean_ = ckpt["scaler_X_mean"]; sx.scale_ = ckpt["scaler_X_scale"]
+    sy = _SS(); sy.mean_ = ckpt["scaler_y_mean"]; sy.scale_ = ckpt["scaler_y_scale"]
+
+    torch.save(
+        {
+            "model_state":     model.state_dict(),
+            "weighter_state":  weighter.state_dict(),
+            "model_config":    model_config,
+            "scaler_X_mean":   sx.mean_,
+            "scaler_X_scale":  sx.scale_,
+            "scaler_y_mean":   sy.mean_,
+            "scaler_y_scale":  sy.scale_,
+            "optimizer_state": best_opt_state if best_model_state is not None else optimizer.state_dict(),
+            "scheduler_state": best_sch_state if best_model_state is not None else scheduler.state_dict(),
+            "epoch":           epoch_offset + len(new_hist["train_total"]),
+            "history":         combined_hist,
+        },
+        save_path,
+    )
+    print(f"Saved updated checkpoint → {save_path}")
+
+    return model, weighter, combined_hist
 
 
 # ---------------------------------------------------------------------------
@@ -554,12 +719,13 @@ if __name__ == "__main__":
 
     print(f"[data] Total supercritical samples across both splits: {n_super}\n")
 
-    model         = NeutronPINN().to(DEVICE)
+    MODEL_CONFIG   = {"num_hidden": 6, "residual": True}
+    model          = NeutronPINN(**MODEL_CONFIG).to(DEVICE)
     scaler_y_torch = TorchScaler(scaler_y, device=DEVICE)
 
     model, weighter, history = train_model(
         model, train_loader, val_loader, scaler_y_torch,
-        epochs=2500, lr=1e-3, patience=500, device=DEVICE,
+        epochs=5000, lr=1e-3, patience=500, device=DEVICE,
     )
 
     # ── Loss curves ───────────────────────────────────────────────────────
@@ -603,10 +769,16 @@ if __name__ == "__main__":
         {
             "model_state":    model.state_dict(),
             "weighter_state": weighter.state_dict(),
+            "model_config":   MODEL_CONFIG,
             "scaler_X_mean":  scaler_X.mean_,
             "scaler_X_scale": scaler_X.scale_,
             "scaler_y_mean":  scaler_y.mean_,
             "scaler_y_scale": scaler_y.scale_,
+            # Full training state for resume support
+            "optimizer_state":  None,   # populated by resume_training() on next run
+            "scheduler_state":  None,
+            "epoch":            len(history["train_total"]),
+            "history":          history,
         },
         "neutron_pinn.pt",
     )

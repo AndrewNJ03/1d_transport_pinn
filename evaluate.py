@@ -30,7 +30,8 @@ DEVICE     = "cuda" if torch.cuda.is_available() else "cpu"
 def load_checkpoint(path: str, device: str) -> tuple:
     ckpt = torch.load(path, map_location=device, weights_only=False)
 
-    model = NeutronPINN().to(device)
+    model_config = ckpt.get("model_config", {})
+    model = NeutronPINN(**model_config).to(device)
     model.load_state_dict(ckpt["model_state"])
     model.eval()
 
